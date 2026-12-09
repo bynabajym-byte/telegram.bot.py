@@ -11,7 +11,7 @@ from telegram.ext import (
     filters
 )
 
-TOKEN ="AAHFCtNMTP3jipCNlZKAtM7GP1PkeY6HJFI:9189573150"
+TOKEN ="9189573150:AAHFCtNMTP3jipCNlZKAtM7GP1PkeY6HJFI"
 
 MUSICBRAINZ_URL = "https://musicbrainz.org/ws/2/recording/"
 
