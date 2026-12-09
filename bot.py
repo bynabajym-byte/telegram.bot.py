@@ -1,126 +1,268 @@
 
 import os
+import re
+import io
 import httpx
 
-from telegram import Update
+from telegram import (
+    Update,
+    InlineKeyboardButton,
+    InlineKeyboardMarkup,
+    InputFile
+)
 from telegram.ext import (
     Application,
     CommandHandler,
     MessageHandler,
+    CallbackQueryHandler,
     ContextTypes,
     filters
 )
 
-TOKEN ="9189573150:AAHFCtNMTP3jipCNlZKAtM7GP1PkeY6HJFI"
+# توکن جدید ربات را اینجا قرار بده
+TOKEN = "9189573150:AAHFCtNMTP3jipCNlZKAtM7GP1PkeY6HJFI"
 
-MUSICBRAINZ_URL = "https://musicbrainz.org/ws/2/recording/"
+# کلید API آدیوس (اختیاری برای درخواست‌های عمومی)
+AUDIUS_API_KEY = os.getenv("AUDIUS_API_KEY", "")
 
-HEADERS = {
-    "User-Agent": "MyMusicBot/1.0 (musicbot@example.com)"
-}
+AUDIUS_URL = "https://api.audius.co/v1"
+
+MAX_FILE_SIZE = 49 * 1024 * 1024
+
+
+def get_headers():
+    headers = {}
+    if AUDIUS_API_KEY:
+        headers["x-api-key"] = AUDIUS_API_KEY
+    return headers
 
 
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(
         "سلام! 🎵\n"
-        "نام آهنگ یا خواننده موردنظرت رو بفرست "
-        "تا برات جست‌وجو کنم."
+        "نام آهنگ یا خواننده را بفرست.\n"
+        "من در Audius جست‌وجو می‌کنم و آهنگ‌های قابل دریافت را به تو نشان می‌دهم."
     )
 
 
 async def search_music(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
-    song_name = update.message.text.strip()
+    query = update.message.text.strip()
 
-    await update.message.reply_text("🔎 در حال جست‌وجوی موسیقی...")
+    if not query:
+        return
 
-    params = {
-        "query": song_name,
-        "fmt": "json",
-        "limit": 5
-    }
+    status = await update.message.reply_text(
+        "🔎 در حال جست‌وجو در Audius..."
+    )
 
     try:
-        async with httpx.AsyncClient(timeout=20) as client:
+        async with httpx.AsyncClient(timeout=30) as client:
 
             response = await client.get(
-                MUSICBRAINZ_URL,
-                params=params,
-                headers=HEADERS
+                f"{AUDIUS_URL}/tracks/search",
+                params={
+                    "query": query,
+                    "limit": 5,
+                    "only_downloadable": "true"
+                },
+                headers=get_headers()
             )
 
             response.raise_for_status()
             data = response.json()
 
-        recordings = data.get("recordings", [])
+        tracks = data.get("data", [])
 
-        if not recordings:
-            await update.message.reply_text(
-                "متأسفانه آهنگی پیدا نشد."
+        if not tracks:
+            await status.edit_text(
+                "متأسفانه آهنگ قابل دریافتی پیدا نشد."
             )
             return
 
-        result = "🎵 نتایج جست‌وجو:\n\n"
+        keyboard = []
+        context.user_data["tracks"] = {}
 
-        for index, song in enumerate(recordings, start=1):
+        result = "🎵 آهنگ‌های پیدا شده:\n\n"
 
-            title = song.get("title", "نامشخص")
+        for index, track in enumerate(tracks, start=1):
 
-            artists = song.get("artist-credit", [])
-            artist_names = []
+            track_id = str(track.get("id", ""))
+            title = track.get("title", "نامشخص")
 
-            for artist in artists:
-                if isinstance(artist, dict):
-                    name = artist.get("name")
-                    if name:
-                        artist_names.append(name)
+            artist = track.get("user", {})
+            artist_name = artist.get("name", "نامشخص")
 
-            artist_name = ", ".join(artist_names) or "نامشخص"
+            duration = track.get("duration", 0)
 
-            releases = song.get("releases", [])
-            album = (
-                releases[0].get("title", "نامشخص")
-                if releases else "نامشخص"
-            )
+            minutes = int(duration // 60)
+            seconds = int(duration % 60)
 
-            duration = song.get("length")
+            duration_text = f"{minutes}:{seconds:02d}"
 
-            if duration:
-                minutes = duration // 60000
-                seconds = (duration % 60000) // 1000
-                duration_text = f"{minutes}:{seconds:02d}"
-            else:
-                duration_text = "نامشخص"
+            if not track_id:
+                continue
+
+            context.user_data["tracks"][track_id] = {
+                "title": title,
+                "artist": artist_name
+            }
 
             result += (
-                f"🔹 نتیجه {index}\n"
-                f"🎵 آهنگ: {title}\n"
+                f"🔹 {index}. {title}\n"
                 f"🎤 خواننده: {artist_name}\n"
-                f"💿 آلبوم: {album}\n"
                 f"⏱ مدت: {duration_text}\n\n"
             )
 
-        await update.message.reply_text(result)
+            keyboard.append([
+                InlineKeyboardButton(
+                    f"⬇️ دریافت {index}",
+                    callback_data=f"track_{track_id}"
+                )
+            ])
 
-    except httpx.HTTPError:
-        await update.message.reply_text(
-            "خطا در ارتباط با پایگاه موسیقی. دوباره تلاش کن."
+        if not keyboard:
+            await status.edit_text(
+                "نتیجه قابل استفاده‌ای پیدا نشد."
+            )
+            return
+
+        await status.edit_text(
+            result + "برای دریافت آهنگ روی دکمه موردنظر بزن:",
+            reply_markup=InlineKeyboardMarkup(keyboard)
         )
 
-    except Exception:
-        await update.message.reply_text(
+    except httpx.HTTPError as error:
+        print("Audius search error:", error)
+
+        await status.edit_text(
+            "خطا در اتصال به Audius. دوباره تلاش کن."
+        )
+
+    except Exception as error:
+        print("Search error:", error)
+
+        await status.edit_text(
             "یک خطای غیرمنتظره رخ داد."
+        )
+
+
+async def download_track(
+    update: Update,
+    context: ContextTypes.DEFAULT_TYPE
+):
+
+    query = update.callback_query
+    await query.answer()
+
+    track_id = query.data.replace("track_", "", 1)
+
+    track = context.user_data.get("tracks", {}).get(track_id)
+
+    if not track:
+        await query.message.reply_text(
+            "اطلاعات آهنگ پیدا نشد. دوباره جست‌وجو کن."
+        )
+        return
+
+    title = track["title"]
+    artist = track["artist"]
+
+    status = await query.message.reply_text(
+        f"⏳ در حال دریافت آهنگ:\n{title}"
+    )
+
+    try:
+        async with httpx.AsyncClient(
+            timeout=60,
+            follow_redirects=True
+        ) as client:
+
+            async with client.stream(
+                "GET",
+                f"{AUDIUS_URL}/tracks/{track_id}/stream",
+                headers=get_headers()
+            ) as response:
+
+                response.raise_for_status()
+
+                content_length = response.headers.get("content-length")
+
+                if content_length and int(content_length) > MAX_FILE_SIZE:
+                    await status.edit_text(
+                        "حجم این آهنگ برای ارسال در تلگرام بیش از حد مجاز است."
+                    )
+                    return
+
+                audio_data = bytearray()
+
+                async for chunk in response.aiter_bytes():
+                    audio_data.extend(chunk)
+
+                    if len(audio_data) > MAX_FILE_SIZE:
+                        await status.edit_text(
+                            "حجم فایل بیشتر از محدودیت ارسال تلگرام است."
+                        )
+                        return
+
+        if not audio_data:
+            await status.edit_text(
+                "فایل صوتی خالی دریافت شد."
+            )
+            return
+
+        safe_title = re.sub(
+            r'[\\/:*?"<>|]',
+            "_",
+            title
+        )
+
+        filename = f"{safe_title}.mp3"
+
+        audio_file = InputFile(
+            io.BytesIO(audio_data),
+            filename=filename
+        )
+
+        await query.message.reply_audio(
+            audio=audio_file,
+            title=title,
+            performer=artist,
+            caption=f"🎵 {title}\n🎤 {artist}"
+        )
+
+        await status.delete()
+
+    except httpx.HTTPError as error:
+        print("Download error:", error)
+
+        await status.edit_text(
+            "دریافت فایل ناموفق بود. ممکن است این آهنگ دیگر قابل دریافت نباشد."
+        )
+
+    except Exception as error:
+        print("Telegram upload error:", error)
+
+        await status.edit_text(
+            "خطا در ارسال آهنگ به تلگرام."
         )
 
 
 def main():
 
-    if not TOKEN:
-        raise RuntimeError("TELEGRAM_BOT_TOKEN تنظیم نشده است.")
+    if not TOKEN or TOKEN == "PASTE_NEW_TELEGRAM_TOKEN_HERE":
+        raise RuntimeError("توکن ربات را وارد کن.")
 
     app = Application.builder().token(TOKEN).build()
 
     app.add_handler(CommandHandler("start", start))
+
+    app.add_handler(
+        CallbackQueryHandler(
+            download_track,
+            pattern=r"^track_"
+        )
+    )
 
     app.add_handler(
         MessageHandler(
